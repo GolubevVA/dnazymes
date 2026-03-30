@@ -7,7 +7,10 @@ This package contains:
 - `dnazymes/discrete_flow_matching` — discrete flow matching config, denoisers, training pipeline, and Optuna search.
 - `dnazymes/lstm` — LSTM-specific config, model, and Optuna search.
 - `dnazymes/transformer` — Transformer-specific config, model, and Optuna search.
-- `dnazymes/ions_classifier` - Ions classifier subpackage. See [ions_classifier README.md](./ions_classifier/README.md).
+- `ions_classifier` - Ions classifier subpackage. See [ions_classifier README.md](./ions_classifier/README.md).
+- `external` — external packages. Consists of external/ddsm library, cloned from [https://github.com/jzhoulab/ddsm](https://github.com/jzhoulab/ddsm).
+
+Discrete Flow Matching implementation is based on [https://github.com/hashaam13/flow](https://github.com/hashaam13/flow).
 
 Entry points:
 
