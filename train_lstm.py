@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+from pathlib import Path
+
+from dnazymes.common import (
+    DEFAULT_DATA_SPLIT_CONFIG,
+    DEFAULT_OPTUNA_CONFIG,
+    OptunaConfig,
+    build_evoaug_augment_fn,
+    build_split_config_from_args,
+    default_data_paths,
+    get_device,
+    load_flat_params,
+    project_root,
+    run_training_pipeline,
+    sample_sequence,
+    set_seed,
+)
+from dnazymes.common.data.datasets import SequenceTokenizer, build_default_experiment_loaders, load_experiment_sequences
+from dnazymes.lstm.config import NOTEBOOK_BEST_PARAMS, build_lstm_configs_from_flat_params
+from dnazymes.lstm.model import LSTMLanguageModel
+from dnazymes.lstm.optuna_search import run_optuna_search
+
+
+def run_train(args: argparse.Namespace) -> None:
+    root = project_root()
+    data_paths = default_data_paths(root)
+    split_config = build_split_config_from_args(args)
+    device = args.device or get_device()
+    set_seed(args.seed)
+
+    params = load_flat_params(args.params_json, NOTEBOOK_BEST_PARAMS)
+    model_config, training_config, augmentation_config = build_lstm_configs_from_flat_params(params)
+    tokenizer = SequenceTokenizer()
+    sequences = load_experiment_sequences(data_paths, split_config)
+    augment_fn = build_evoaug_augment_fn(**augmentation_config)
+    loaders = build_default_experiment_loaders(
+        sequences,
+        tokenizer,
+        max_len=split_config.max_len,
+        batch_size=training_config.batch_size,
+        augment_fn=augment_fn,
+    )
+
+    model = LSTMLanguageModel(tokenizer.vocab_size, model_config).to(device)
+    checkpoint_path = Path(args.best_checkpoint)
+    result = run_training_pipeline(
+        model=model,
+        training_config=training_config,
+        train_loaders=loaders.train_loaders,
+        val_loader=loaders.val_loader,
+        test_loader=loaders.test_loader,
+        checkpoint_path=checkpoint_path,
+        model_config=model_config,
+        device=device,
+        vocab_size=tokenizer.vocab_size,
+        pad_token_id=tokenizer.pad_token_id,
+        extra_payload={
+            "model_family": "lstm",
+            "data_paths": {
+                "rna_cleaving_sequences": str(data_paths.rna_cleaving_sequences),
+                "all_dnazyme_sequences": str(data_paths.all_dnazyme_sequences),
+            },
+            "data_split_config": asdict(split_config),
+            "augmentation_config": augmentation_config,
+            "flat_params": params,
+        },
+    )
+
+    print(f"Device: {device}")
+    for stage_result in result.stage_results:
+        print(
+            f"{stage_result.stage_name}: best_epoch={stage_result.best_epoch}, "
+            f"best_val_nll={stage_result.best_val_nll:.6f}, best_val_ppl={stage_result.best_val_ppl:.6f}"
+        )
+    print(f"Final validation perplexity: {result.final_val_ppl:.6f}")
+    if result.test_ppl is not None:
+        print(f"Test perplexity: {result.test_ppl:.6f}")
+    print(f"Best checkpoint saved to: {checkpoint_path}")
+
+    for index in range(args.sample_count):
+        sequence = sample_sequence(
+            model,
+            tokenizer,
+            device=device,
+            max_len=training_config.sample_max_len,
+            temperature=training_config.sample_temperature,
+            top_k=training_config.sample_top_k,
+        )
+        print(f"sample_{index + 1}: {sequence} | len={len(sequence)}")
+
+
+def run_tune(args: argparse.Namespace) -> None:
+    root = project_root()
+    data_paths = default_data_paths(root)
+    split_config = build_split_config_from_args(args)
+    device = args.device or get_device()
+    set_seed(args.seed)
+
+    optuna_config = OptunaConfig(
+        n_trials=args.n_trials,
+        timeout_seconds=args.timeout,
+        warmup_steps=args.warmup_steps,
+    )
+    result = run_optuna_search(
+        data_paths=data_paths,
+        split_config=split_config,
+        device=device,
+        optuna_config=optuna_config,
+        seed=args.seed,
+        best_params_output=args.best_params_out,
+    )
+    print(f"Best validation NLL/token: {result.best_value:.6f}")
+    print("Best params:")
+    for key, value in result.best_params.items():
+        print(f"  {key}: {value}")
+    if args.best_params_out is not None:
+        print(f"Best params saved to: {args.best_params_out}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train or tune the DNAzyme LSTM model.")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    train_parser = subparsers.add_parser("train", help="Run the 3-stage LSTM training pipeline.")
+    train_parser.add_argument("--best-checkpoint", type=str, required=True, help="Path where the best checkpoint will be saved.")
+    train_parser.add_argument(
+        "--params-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file with flat params or with a top-level 'best_params' field.",
+    )
+    train_parser.add_argument("--sample-count", type=int, default=10, help="How many samples to print after training.")
+    train_parser.set_defaults(handler=run_train)
+
+    tune_parser = subparsers.add_parser("tune", help="Run Optuna search for the 3-stage LSTM pipeline.")
+    tune_parser.add_argument("--n-trials", type=int, default=DEFAULT_OPTUNA_CONFIG.n_trials)
+    tune_parser.add_argument("--timeout", type=int, default=DEFAULT_OPTUNA_CONFIG.timeout_seconds)
+    tune_parser.add_argument("--warmup-steps", type=int, default=DEFAULT_OPTUNA_CONFIG.warmup_steps)
+    tune_parser.add_argument("--best-params-out", type=Path, default=None, help="Optional JSON output for best params.")
+    tune_parser.set_defaults(handler=run_tune)
+
+    for subparser in (train_parser, tune_parser):
+        subparser.add_argument("--device", type=str, default=None, help="Override device: cpu, cuda, or mps.")
+        subparser.add_argument("--seed", type=int, default=DEFAULT_DATA_SPLIT_CONFIG.random_state)
+        subparser.add_argument("--max-len", type=int, default=DEFAULT_DATA_SPLIT_CONFIG.max_len)
+        subparser.add_argument("--val-size", type=float, default=DEFAULT_DATA_SPLIT_CONFIG.val_size)
+        subparser.add_argument("--test-size", type=float, default=DEFAULT_DATA_SPLIT_CONFIG.test_size)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.handler(args)
+
+
+if __name__ == "__main__":
+    main()
